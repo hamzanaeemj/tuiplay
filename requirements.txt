@@ -1,0 +1,5 @@
+rich>=13
+mutagen>=1.47
+pillow>=10
+numpy>=1.24
+miniaudio>=1.59

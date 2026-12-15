@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tuiplay"
+version = "0.2.0"
+description = "Terminal music player with ASCII cover art, theme-from-artwork and a live equalizer"
+requires-python = ">=3.9"
+dependencies = ["rich>=13", "mutagen>=1.47", "pillow>=10", "numpy>=1.24", "miniaudio>=1.59"]
+
+[project.scripts]
+tuiplay = "tuiplay.cli:main"
+
+[tool.setuptools]
+packages = ["tuiplay"]
