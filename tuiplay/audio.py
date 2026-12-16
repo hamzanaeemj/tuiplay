@@ -23,9 +23,15 @@ class Player:
         self.data: np.ndarray | None = None   # (frames, 2) int16
         self.pos = 0                          # frames
         self.paused = False
+        self.muted = False
         self.ended = False                    # set by the audio thread at EOF
         self.volume = volume
         self.device = None
+        # one-slot background decode cache for the *next* track
+        self._pre_lock = threading.Lock()
+        self._pre: tuple | None = None        # (path, samples)
+        self._pre_path: Path | None = None    # path currently being decoded
+        self._pre_thread: threading.Thread | None = None
         if open_device:
             try:
                 self.device = miniaudio.PlaybackDevice(
@@ -37,6 +43,7 @@ class Player:
             next(gen)  # miniaudio wants a primed generator
             self.device.start(gen)
 
+    # ---- audio thread ---------------------------------------------------- #
     def _stream(self):
         required = yield b""
         while True:
@@ -50,7 +57,7 @@ class Player:
                 else:
                     end = min(self.pos + n, len(d))
                     chunk = d[self.pos:end]
-                    gain = self.volume ** 2
+                    gain = 0.0 if self.muted else self.volume ** 2
                     if gain < 0.999:
                         chunk = (chunk * gain).astype(np.int16)
                     if len(chunk) < n:
@@ -59,13 +66,53 @@ class Player:
                     self.pos = end
             required = yield out
 
-    def load(self, path: Path):
+    # ---- loading --------------------------------------------------------- #
+    @classmethod
+    def _decode(cls, path: Path) -> np.ndarray:
         dec = miniaudio.decode_file(str(path), output_format=miniaudio.SampleFormat.SIGNED16,
-                                    nchannels=2, sample_rate=self.SR)
-        arr = np.frombuffer(dec.samples, dtype=np.int16).reshape(-1, 2)
+                                    nchannels=2, sample_rate=cls.SR)
+        return np.frombuffer(dec.samples, dtype=np.int16).reshape(-1, 2)
+
+    def preload(self, path: Path):
+        """Decode `path` on a background thread so the next load() of it is instant."""
+        with self._pre_lock:
+            if self._pre_path == path or (self._pre is not None and self._pre[0] == path):
+                return
+            self._pre, self._pre_path = None, path
+
+        def work():
+            try:
+                arr = self._decode(path)
+            except Exception:
+                arr = None
+            with self._pre_lock:
+                if self._pre_path == path:        # not superseded meanwhile
+                    self._pre = (path, arr) if arr is not None else None
+                    self._pre_path = None
+
+        t = threading.Thread(target=work, daemon=True)
+        self._pre_thread = t
+        t.start()
+
+    def is_preloaded(self, path: Path) -> bool:
+        with self._pre_lock:
+            return self._pre is not None and self._pre[0] == path
+
+    def load(self, path: Path):
+        with self._pre_lock:
+            pending = self._pre_thread if self._pre_path == path else None
+        if pending:
+            pending.join()                         # already decoding it: wait, don't decode twice
+        arr = None
+        with self._pre_lock:
+            if self._pre is not None and self._pre[0] == path:
+                arr, self._pre = self._pre[1], None
+        if arr is None:
+            arr = self._decode(path)
         with self.lock:
             self.data, self.pos, self.ended = arr, 0, False
 
+    # ---- transport ------------------------------------------------------- #
     @property
     def duration(self) -> float:
         return 0.0 if self.data is None else len(self.data) / self.SR

@@ -130,3 +130,34 @@ def read_track(path: Path) -> Track:
         cover = generated_cover(f"{out['artist']}|{out['album']}|{out['title']}")
     return Track(path, out["title"], out["artist"], out["album"], out["meta"],
                  duration, cover, has_art, extract_theme(cover))
+
+
+@dataclass(frozen=True)
+class Summary:
+    """Cheap per-file info for queue lists (no cover decoding)."""
+    title: str
+    artist: str
+    duration: float | None
+
+
+def read_summary(path: Path) -> Summary:
+    title, artist, dur = path.stem, "", None
+    try:
+        if path.suffix.lower() == ".mp3":
+            a = MP3(path)
+            dur = float(a.info.length)
+            t = a.tags
+            if t:
+                def txt(k):
+                    f = t.get(k)
+                    return "; ".join(str(x) for x in f.text) if f is not None and getattr(f, "text", None) else ""
+                title, artist = txt("TIT2") or title, txt("TPE1")
+        else:
+            f = mutagen.File(path, easy=True)
+            if f is not None:
+                dur = float(f.info.length)
+                title = "; ".join(f.get("title", [])) or title
+                artist = "; ".join(f.get("artist", []))
+    except Exception:
+        pass
+    return Summary(title, artist, dur)

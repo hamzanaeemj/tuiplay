@@ -11,23 +11,35 @@ import time
 from rich.cells import cell_len
 from rich.color import ColorSystem
 
-_ESC = re.compile(r"\x1b[\[O][0-9;]*([A-Za-z~])")
-_ARROWS = {"A": "up", "B": "down", "C": "right", "D": "left"}
+_ESC = re.compile(r"\x1b[\[O]([0-9;]*)([A-Za-z~])")
+_LETTER = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end", "Z": "backtab"}
+_TILDE = {"1": "home", "7": "home", "4": "end", "8": "end", "5": "pgup", "6": "pgdn",
+          "3": "delete", "2": "insert"}
+_PLAIN = {"\t": "tab", "\x7f": "backspace", "\b": "backspace"}
+
+
+def _decode_csi(params: str, final: str) -> str:
+    if final == "~":
+        return _TILDE.get(params.split(";")[0], "?")
+    name = _LETTER.get(final, "?")
+    if name in ("up", "down", "left", "right") and params.endswith(";2"):
+        return "shift-" + name
+    return name
 
 
 def parse_keys(data: str) -> list:
-    """Raw terminal bytes -> key names ('up', 'left', 'esc', or the character itself)."""
+    """Raw terminal bytes -> key names ('up', 'shift-down', 'pgdn', 'tab', 'esc', or the character)."""
     out, i = [], 0
     while i < len(data):
         m = _ESC.match(data, i)
         if m:
-            out.append(_ARROWS.get(m.group(1), "?"))
+            out.append(_decode_csi(m.group(1), m.group(2)))
             i = m.end()
         elif data[i] == "\x1b":
             out.append("esc")
             i += 1
         else:
-            out.append(data[i])
+            out.append(_PLAIN.get(data[i], data[i]))
             i += 1
     return out
 
@@ -68,11 +80,12 @@ class Keys:
 
     def _win(self):  # pragma: no cover
         import msvcrt
-        names = {"H": "up", "P": "down", "K": "left", "M": "right"}
+        names = {"H": "up", "P": "down", "K": "left", "M": "right", "G": "home", "O": "end",
+                 "I": "pgup", "Q": "pgdn", "S": "delete"}
         while not self._stop.is_set():
             if msvcrt.kbhit():
                 ch = msvcrt.getwch()
-                self.q.put(names.get(msvcrt.getwch(), "?") if ch in ("\x00", "\xe0") else ch)
+                self.q.put(names.get(msvcrt.getwch(), "?") if ch in ("\x00", "\xe0") else _PLAIN.get(ch, ch))
             else:
                 time.sleep(0.02)
 
@@ -98,12 +111,17 @@ class Screen:
         self.size = None
 
     def __enter__(self):
-        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J")
+        sys.stdout.write("\x1b[22;0t\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J")
         sys.stdout.flush()
         return self
 
     def __exit__(self, *a):
-        sys.stdout.write("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
+        sys.stdout.write("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l\x1b[23;0t")
+        sys.stdout.flush()
+
+    def set_title(self, title: str):
+        """Window/tab title (restored on exit by the title-stack push/pop)."""
+        sys.stdout.write("\x1b]0;" + title.replace("\x1b", "").replace("\x07", "") + "\x07")
         sys.stdout.flush()
 
     def _ansi(self, line) -> str:

@@ -12,14 +12,32 @@ from rich.segment import Segment
 from rich.style import Style
 
 from .art import render_art
-from .audio import Player
 from .colors import Theme, mix, sty
 from .metadata import Track
 from .spectrum import Spectrum
 
 MIN_W, MIN_H = 44, 12
-HINTS = [("space", "pause"), ("←→", "seek"), ("↑↓", "vol"), ("n/p", "track"),
-         ("a", "art"), ("r", "repeat"), ("q", "quit")]
+HINTS_PLAYER = [("space", "pause"), ("←→", "seek"), ("↑↓", "vol"), ("n/p", "track"), ("s", "shuffle"),
+                ("r", "repeat"), ("tab", "queue"), ("m", "mute"), ("a", "art"), ("q", "quit")]
+HINTS_QUEUE = [("↑↓", "select"), ("enter", "play"), ("t", "play next"), ("x", "remove"),
+               ("J/K", "move"), ("tab", "back"), ("space", "pause"), ("q", "quit")]
+
+
+@dataclass(frozen=True)
+class QueueRow:
+    pos: int
+    title: str
+    artist: str
+    duration: float | None
+    state: str            # played | playing | next | queued
+
+
+@dataclass(frozen=True)
+class QueueState:
+    rows: tuple           # visible QueueRows only
+    top: int
+    cursor: int
+    total: int
 
 
 @dataclass
@@ -28,16 +46,20 @@ class ViewState:
     track: Track
     theme: Theme            # current (possibly mid-fade) theme
     theme_target: Theme     # where the fade is heading
-    index: int
+    index: int              # position in the queue
     count: int
     mode: str               # ascii | blocks | mono
-    repeat: bool
+    shuffle: bool
+    repeat: str             # off | all | one
     position: float
     duration: float
     paused: bool
     volume: float
+    muted: bool
     notice: str
     spectrum: Spectrum
+    view: str = "player"    # player | queue
+    queue: QueueState | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +79,7 @@ class Layout:
     bw: int          # bar width
     gap: int
     nbands: int
+    queue_rows: int  # list rows available on the queue page
 
 
 def fmt_time(s: float) -> str:
@@ -84,6 +107,13 @@ def seg_line(pieces: list, width: int, base: Style) -> list:
     if used < width:
         segs.append(Segment(" " * (width - used), base))
     return segs
+
+
+def two_col(left: list, right: list, width: int, base: Style) -> list:
+    """Left-aligned pieces (truncated if needed) plus right-aligned pieces on one line."""
+    rw = sum(cell_len(t) for t, _ in right)
+    lw = max(0, width - rw - 1)
+    return seg_line(left, lw, base) + [Segment(" ", base)] + seg_line(right, rw, base)
 
 
 def compute_layout(W: int, H: int, meta_len: int) -> Layout | None:
@@ -118,12 +148,12 @@ def compute_layout(W: int, H: int, meta_len: int) -> Layout | None:
             break
     nbands = max(8, min(64, (info_w + gap) // (bw + gap)))
     return Layout(W, H, cw, body_h, art_w, art_h, show_art, info_w, meta_n, eq_h,
-                  body_h - head - meta_n - eq_h, body_h - eq_h, bw, gap, nbands)
+                  body_h - head - meta_n - eq_h, body_h - eq_h, bw, gap, nbands, max(1, body_h - 2))
 
 
 class Renderer:
-    """Builds frames. Static parts (art, text, borders) are cached; only the equalizer,
-    progress bar and notice row are rebuilt each frame, so the screen diff stays tiny."""
+    """Builds frames. Static parts (art, text, borders, queue list) are cached; only the
+    equalizer, progress bar and notice row are rebuilt each frame, so the screen diff stays tiny."""
 
     def __init__(self):
         self._static_key = None
@@ -145,20 +175,21 @@ class Renderer:
         th, trk = s.theme, s.track
         base = sty(th.fg, th.bg)
         bst = sty(th.border, th.bg)
-        W, cw = lay.W, lay.cw
+        cw = lay.cw
+        in_player = s.view != "queue" or s.queue is None
 
         def wrap(content):
             return [Segment("│", bst), Segment("  ", base)] + content + [Segment("  ", base), Segment("│", bst)]
 
         art = self._get_art(s, lay)
-        skey = (lay, th, id(trk), s.mode, s.repeat, s.index, s.count)
+        skey = (lay, th, id(trk), s.mode, s.shuffle, s.repeat, s.index, s.count, s.view, s.queue)
         if self._static_key != skey:
             self._static_key = skey
-            self._static = self._build_static(s, lay, art, wrap, base, bst)
+            self._static = self._build_static(s, lay, art, wrap, base, bst, in_player)
         st = self._static
 
         lines = [st["top"], st["blank"]]
-        eq_rows = s.spectrum.rows(lay.eq_h, lay.bw, lay.gap) if lay.eq_h else []
+        eq_rows = s.spectrum.rows(lay.eq_h, lay.bw, lay.gap) if (lay.eq_h and in_player) else []
         for y in range(lay.body_h):
             row = st["rows"][y]
             if row is None:  # dynamic equalizer row
@@ -189,18 +220,56 @@ class Renderer:
             self._art_key = key
         return self._art
 
-    def _build_static(self, s, lay, art, wrap, base, bst) -> dict:
-        th, trk, W = s.theme, s.track, lay.W
-        sep = "─" * min(lay.info_w, 46)
-        info = [
+    def _info_lines(self, s: ViewState, lay: Layout, base: Style, bst: Style) -> list:
+        """Right-hand column of the player page (title, artist, album, metadata)."""
+        th, trk = s.theme, s.track
+        pieces = [
             [(trk.title, sty(mix(th.fg, (255, 255, 255), 0.4), th.bg, bold=True))],
             [(trk.artist, sty(th.accent, th.bg, bold=True))],
             [(trk.album, sty(th.dim, th.bg, italic=True))],
-            [(sep, bst)],
+            [("─" * min(lay.info_w, 46), bst)],
         ]
         for label, value in trk.meta[:lay.meta_n]:
-            info.append([(f"{label:<13}", sty(th.dim, th.bg)), (value, sty(th.fg, th.bg))])
-        info += [[] for _ in range(lay.pad_n)]
+            pieces.append([(f"{label:<13}", sty(th.dim, th.bg)), (value, sty(th.fg, th.bg))])
+        pieces += [[] for _ in range(lay.pad_n)]
+        return [seg_line(p, lay.info_w, base) for p in pieces]
+
+    def _queue_lines(self, s: ViewState, lay: Layout, base: Style, bst: Style) -> list:
+        """Right-hand column of the queue page."""
+        th, q, w = s.theme, s.queue, lay.info_w
+        plural = "" if q.total == 1 else "s"
+        lines = [
+            two_col([("Queue", sty(th.accent, th.bg, bold=True)),
+                     (f"  ·  {q.total} track{plural}", sty(th.dim, th.bg))],
+                    [(f"{q.cursor + 1 if q.total else 0}/{q.total}", sty(th.dim, th.bg))], w, base),
+            seg_line([("─" * w, bst)], w, base),
+        ]
+        for r in q.rows:
+            sel = r.pos == q.cursor
+            bg = mix(th.bg, th.accent, 0.20) if sel else th.bg
+            if r.state == "playing":
+                tcol, bold = th.accent, True
+            elif r.state == "played":
+                tcol, bold = th.dim, False
+            else:
+                tcol, bold = th.fg, sel
+            marker = {"playing": "▶ ", "next": "» "}.get(r.state, "  ")
+            left = [(marker, sty(th.accent, bg, bold=True)),
+                    (f"{r.pos + 1:>3}  ", sty(th.dim, bg)),
+                    (r.title, sty(tcol, bg, bold=bold))]
+            if r.artist:
+                left.append((f"  {r.artist}", sty(th.dim, bg)))
+            dur = fmt_time(r.duration) if r.duration is not None else "--:--"
+            lines.append(two_col(left, [(dur, sty(th.dim, bg))], w, sty(th.fg, bg)))
+        if not q.rows:
+            lines.append(seg_line([("Queue is empty", sty(th.dim, th.bg))], w, base))
+        return lines
+
+    def _build_static(self, s, lay, art, wrap, base, bst, in_player) -> dict:
+        th, W = s.theme, lay.W
+        info = (self._info_lines(s, lay, base, bst) if in_player
+                else self._queue_lines(s, lay, base, bst))
+        blank_info = [Segment(" " * lay.info_w, base)]
 
         left, rows = {}, []
         for y in range(lay.body_h):
@@ -210,19 +279,20 @@ class Renderer:
                 lp = list(art[ay]) if 0 <= ay < lay.art_h else [Segment(" " * lay.art_w, base)]
                 lp.append(Segment("   ", base))
             left[y] = lp
-            if lay.eq_h and y >= lay.eq_y0:
-                rows.append(None)
+            if in_player and lay.eq_h and y >= lay.eq_y0:
+                rows.append(None)  # equalizer rows are filled in every frame
             else:
-                rows.append(wrap(lp + seg_line(info[y] if y < len(info) else [], lay.info_w, base)))
+                rows.append(wrap(lp + (info[y] if y < len(info) else blank_info)))
 
-        label = " ♫ Now Playing "
-        right = f" {s.index + 1}/{s.count}" + (" · repeat" if s.repeat else "") + " "
+        label = " ♫ Now Playing " if in_player else " ♫ Queue "
+        flags = (["shuffle"] if s.shuffle else []) + ([f"repeat {s.repeat}"] if s.repeat != "off" else [])
+        right = " " + " · ".join(flags + [f"{s.index + 1}/{s.count}"]) + " "
         fill = W - 4 - cell_len(label) - cell_len(right)
         top = seg_line([("╭─", bst), (label, sty(th.accent, th.bg, bold=True)), ("─" * max(0, fill), bst),
                         (right, sty(th.dim, th.bg)), ("─╮", bst)], W, base)
 
         pcs, used = [], 0
-        for k, v in HINTS:
+        for k, v in (HINTS_PLAYER if in_player else HINTS_QUEUE):
             need = cell_len(k) + cell_len(v) + 3
             if 4 + used + need > W:
                 break
@@ -242,10 +312,11 @@ class Renderer:
         vol = []
         if cw >= 70:
             vw = 8
-            filled = round(s.volume * vw)
+            filled = 0 if s.muted else round(s.volume * vw)
             vol = [("   vol ", sty(th.dim, th.bg))]
             vol += [("━", sty(th.accent if i < filled else mix(th.dim, th.bg, 0.4), th.bg)) for i in range(vw)]
-            vol += [(f" {int(s.volume * 100):3d}%", sty(th.dim, th.bg))]
+            vol += [(" mute" if s.muted else f" {int(s.volume * 100):3d}%", sty(th.dim, th.bg))]
+            vol += [(" " if s.muted else "", sty(th.dim, th.bg))]
         fixed = sum(cell_len(t) for t, _ in left + right + vol)
         bw = max(8, cw - fixed)
         knob = min(bw - 1, int(pos / dur * bw))
