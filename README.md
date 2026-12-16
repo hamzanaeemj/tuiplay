@@ -13,6 +13,7 @@ Options: `--mode ascii|blocks|mono`, `--volume 0-1`, `--shuffle/--no-shuffle`,
 `--repeat [off|all|one]`, `--truecolor`. Volume, art style, shuffle and repeat are remembered
 between runs (`~/.config/tuiplay/settings.json`); flags override them.
 
+![tuiplay screenshot](docs/screenshot.png)
 ## Keys
 
 | player page                    |                                 | queue page (`tab`)                          |                          |
